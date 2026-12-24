@@ -1,0 +1,95 @@
+# mindfork
+
+**Computational neuroscience and dynamical systems simulator: attractor bifurcation, global workspace ignition and integrated information (Phi).**
+
+`mindfork` integrates small continuous-time recurrent networks (`N = 16` units, classical RK4) on the
+CPU with pure Python + NumPy. It studies how Hebbian plasticity shapes attractor landscapes, how a
+recurrent workspace hub produces a nonlinear all-or-none ignition, and how much information a network
+integrates beyond its parts, measured by a Gaussian integrated-information proxy `Phi_MI`.
+
+![mindfork demo: twin attractor bifurcation, global workspace ignition and integrated information sweep](docs/demo.gif)
+
+## Proof sheet
+
+![mindfork proof sheet: six computational neuroscience presets](docs/proof-sheet.png)
+
+## Models
+
+- **Continuous-time recurrent rate network.** `tau dx/dt = -x + tanh(J W x + I(t)) + noise`, integrated
+  with RK4 and vectorised NumPy updates. Every preset runs in well under a second.
+- **Hebbian plasticity with weight decay.** `dW/dt = eta (x x^T) - lambda W`. Repeated structured input
+  deepens attractor wells, measured by the continuous Hopfield-style energy `E = -1/2 x^T W x`.
+- **Twin-network attractor bifurcation.** Two networks start from identical weights `W_0` and the same
+  initial state. They receive slightly different structured input streams, and Hebbian plasticity
+  drives them into distinct stable attractor basins. Basin separation is measured by relaxing identical
+  probe states on each final weight matrix and comparing the endpoints.
+- **Global workspace ignition.** Three sensory modules (4 units each) are coupled bottom-up and
+  top-down to a 4-unit recurrent workspace hub with a sigmoid transfer function. Below a critical
+  stimulus gain `g_c` the workspace stays silent; above `g_c` it ignites and broadcasts.
+- **Integrated information proxy `Phi_MI`.** Following Barrett & Seth (2011), the stochastic
+  interaction of a bipartition `{A, B}` is written in Gaussian mutual-information form as
+  `SI = I(X_t; X_t+1) - I(A_t; A_t+1) - I(B_t; B_t+1) + I(A_t+1; B_t+1)`. `Phi_MI` is the minimum of
+  `SI` over a fixed deterministic set of 16 balanced bipartitions (the minimum information
+  partition), normalised by `N/2 - 1`. One evaluation takes a few milliseconds.
+
+## Presets
+
+| Preset | What it shows |
+| --- | --- |
+| `twin-attractor-fork` | Two identical networks diverge into distinct attractor basins under different Hebbian input streams |
+| `global-workspace-ignition` | Sub-threshold decay versus supra-threshold workspace ignition, with the ignition curve and `g_c` |
+| `integrated-info-phi-sweep` | `Phi_MI` as inter-module coupling `J` grows from disconnected modules |
+| `hebbian-trait-crystallization` | Repeated patterns deepen attractor wells; relaxed probes settle into the stored patterns |
+| `modular-vs-integrated-net` | Modular network versus recurrently integrated network: `Phi_MI` and connectivity |
+| `perturbation-resilience` | Impulse perturbation: the crystallized attractor recovers, the untrained network does not |
+
+## Install
+
+```bash
+pip install .
+```
+
+## CLI
+
+```bash
+mindfork list
+mindfork render --preset twin-attractor-fork -o twin.png
+mindfork simulate --preset global-workspace-ignition --trajectory
+mindfork sheet -o docs/proof-sheet.png
+mindfork demo -o docs/demo.gif
+mindfork studio --port 8765
+```
+
+Common overrides: `--coupling`, `--plasticity`, `--gain`, `--noise`, `--seed`.
+
+## Studio
+
+`mindfork studio` starts a dark local web UI with a preset selector and sliders for recurrent
+coupling, Hebbian plasticity, input gain and noise, plus one-click PNG and JSON export.
+
+## Python API
+
+```python
+from mindfork import simulate, telemetry
+
+result = simulate("integrated-info-phi-sweep")
+print(telemetry(result))
+```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+ruff check .
+pytest
+```
+
+## References
+
+- J. J. Hopfield (1984). Neurons with graded response have collective computational properties like those of two-state neurons. *PNAS*.
+- S. Dehaene, M. Kerszberg, J.-P. Changeux (1998). A neuronal model of a global workspace in effortful cognitive tasks. *PNAS*.
+- A. B. Barrett, A. K. Seth (2011). Practical measures of integrated information for time-series data. *PLoS Computational Biology*.
+
+## License
+
+MIT (c) 2026 proofgauge
