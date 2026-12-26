@@ -68,21 +68,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command in ("render", "simulate"):
+        try:
+            res = simulate(args.preset, _overrides(args), args.seed)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.command == "list":
         for p in list_presets():
             print(f"{p.preset_id:30s} | {p.kind:10s} | N {p.n_units:2d} | {p.title}")
         return 0
     if args.command == "render":
-        res = simulate(args.preset, _overrides(args), args.seed)
         img = render_frame(res, args.width, args.height)
         out = _ensure_parent(args.output)
         img.save(out, format="PNG")
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(res))}")
         return 0
     if args.command == "simulate":
-        res = simulate(args.preset, _overrides(args), args.seed)
-        text = json.dumps(trajectory_json(res) if args.trajectory else telemetry(res), indent=1)
+        text = json.dumps(trajectory_json(res) if args.trajectory else telemetry(res), indent=1, allow_nan=False)
         if args.output:
             _ensure_parent(args.output).write_text(text, encoding="utf-8")
             print(f"Wrote JSON: {args.output}")

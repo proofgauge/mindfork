@@ -115,6 +115,29 @@ python -m pytest -q tests/test_partitions.py
 
 The export records the seed, partition count and up to 400 time indices including the first and last sample. The same indices select every trajectory, projection and time curve. The independent coupling sweep keeps its own axis.
 
+## Check perturbation recovery
+
+```bash
+python -m mindfork simulate --preset perturbation-resilience --trajectory -o response.json
+python -m pytest -W error tests/test_resilience.py
+```
+
+The distance is the smaller root-mean-square error to the bipolar target
+or its negative, measured before and after the impulse. The threshold is
+10 percent of the peak distance in the first 20 post-impulse samples.
+Recovery starts at the first sample that stays below this threshold
+through the rest of the recorded run. Times are relative to the impulse.
+
+With seed 13, the trained run recovers after 2.35 time units. The untrained
+run does not recover within 19.95 units. A missing recovery has a JSON
+time of `null` and a false `recovery_observed_*` flag. In Python the time
+field holds the observation limit in that case. Exports with room for
+three or more samples always include the impulse and both endpoints.
+
+The integration sweep reports the scaled coupling passed to the network
+constructor. For example, `--coupling 2` sweeps from 0 to 5. The stability
+rescaling of the resulting connectivity matrix still applies.
+
 ## License
 
 MIT (c) 2026 proofgauge

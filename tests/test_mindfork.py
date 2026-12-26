@@ -202,7 +202,8 @@ def test_cli_list_simulate_render(tmp_path, capsys):
     png = tmp_path / "nested" / "frame.png"
     assert main(["render", "--preset", "perturbation-resilience", "-o", str(png), "--width", "480",
                  "--height", "300"]) == 0
-    assert Image.open(png).size == (480, 300)
+    with Image.open(png) as image:
+        assert image.size == (480, 300)
     js = tmp_path / "traj.json"
     assert main(["simulate", "--preset", "twin-attractor-fork", "--trajectory", "-o", str(js)]) == 0
     assert "trajectory_a" in json.loads(js.read_text())
@@ -211,11 +212,12 @@ def test_cli_list_simulate_render(tmp_path, capsys):
 def test_cli_sheet_and_demo(tmp_path):
     sheet = tmp_path / "sheet.png"
     assert main(["sheet", "-o", str(sheet)]) == 0
-    assert Image.open(sheet).size[0] > 2000
+    with Image.open(sheet) as image:
+        assert image.size[0] > 2000
     gif = tmp_path / "demo.gif"
     assert main(["demo", "-o", str(gif)]) == 0
-    im = Image.open(gif)
-    assert im.size == (480, 270)
+    with Image.open(gif) as image:
+        assert image.size == (480, 270)
     assert gif.stat().st_size < 8_000_000
 
 
@@ -247,6 +249,7 @@ def test_studio_endpoints():
         png = urllib.request.urlopen(base + "/api/render.png?preset=modular-vs-integrated-net", timeout=20)
         assert png.headers["Content-Type"] == "image/png"
         assert png.read(8) == b"\x89PNG\r\n\x1a\n"
+        png.close()
         data = json.loads(urllib.request.urlopen(
             base + "/api/analyze?preset=perturbation-resilience&gain=1.0", timeout=20).read())
         assert data["regime"] == "BASIN RESTORED" and "seconds" in data
@@ -256,10 +259,12 @@ def test_studio_endpoints():
         assert "curves" in json.loads(js.read())
         with pytest.raises(urllib.error.HTTPError) as err:
             urllib.request.urlopen(base + "/api/analyze?preset=bad", timeout=10)
-        assert err.value.code == 400
+        with err.value as response:
+            assert response.code == 400
         with pytest.raises(urllib.error.HTTPError) as err:
             urllib.request.urlopen(base + "/missing", timeout=10)
-        assert err.value.code == 404
+        with err.value as response:
+            assert response.code == 404
     finally:
         server.shutdown()
         server.server_close()

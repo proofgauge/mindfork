@@ -76,6 +76,10 @@ def _params(spec: PresetSpec, ov: SimOverrides | None) -> dict[str, float]:
             v = getattr(ov, k)
             if v is not None:
                 p[k] = float(v)
+    if not all(np.isfinite(v) for v in p.values()):
+        raise ValueError("model parameters must be finite")
+    if p["noise"] < 0 or (spec.kind == "phi-sweep" and p["coupling"] < 0):
+        raise ValueError("noise amplitudes and sweep coupling must be nonnegative")
     return p
 
 
@@ -588,18 +592,20 @@ def _workspace(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
 
 def _phi_sweep(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     n = N_UNITS
-    js = np.linspace(0.0, 2.5, 21)
-    phis, dims, store = [], [], []
+    js = np.linspace(0.0, 2.5, 21) * p["coupling"]
+    phis, dims = [], []
+    best = -np.inf
     for jv in js:
         rng = np.random.default_rng(seed)
-        w = topology_weights(rng, n, jv * p["coupling"], "integrated")
+        w = topology_weights(rng, n, jv, "integrated")
         tr = linear_trajectory(w, p["noise"], 2400, rng)
-        store.append((w, tr))
         phis.append(phi_mip(tr))
+        if phis[-1] > best:
+            best, best_weights, best_trace = phis[-1], w, tr
         dims.append(participation_ratio(tr))
     phis = np.array(phis)
     k = int(np.argmax(phis))
-    w, tr = store[k]
+    w, tr = best_weights, best_trace
     rng = np.random.default_rng(seed)
     w_mod = topology_weights(rng, n, 0.0, "modular")
     tr_mod = linear_trajectory(w_mod, p["noise"], 2400, rng)
@@ -743,6 +749,15 @@ def _modular(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     )
 
 
+def _sustained_recovery(after: np.ndarray) -> tuple[float, bool, float]:
+    """First sample below threshold through the end, or the observation limit."""
+    threshold = 0.1 * float(np.max(after[:20]))
+    outside = np.flatnonzero(after >= threshold)
+    first = int(outside[-1]) + 1 if outside.size else 0
+    last = len(after) - 1
+    return min(first, last) * DT, first <= last, threshold
+
+
 def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     n = N_UNITS
     rng = np.random.default_rng(seed)
@@ -754,6 +769,7 @@ def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     kick_t, steps = 120, 520
     direction = rng.normal(0, 1, n)
     direction /= np.linalg.norm(direction)
+    impulse = 1.2 * np.sqrt(n) * direction
 
     def run(wm: np.ndarray):
         x = target.astype(float) * 0.9
@@ -761,27 +777,21 @@ def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
         for s in range(steps):
             x = rk4_step(x, lambda y, ww=wm: rate_rhs(y, ww, 0.0), DT)
             if s == kick_t:
-                x = x + 1.2 * np.sqrt(n) * direction
+                x = x + impulse
             out[s] = x
         dist = np.minimum(
             np.linalg.norm(out - target, axis=1), np.linalg.norm(out + target, axis=1)
         ) / np.sqrt(n)
-        dist[:kick_t] = 0.0
         return out, dist
 
     tr_c, d_c = run(w * j)
     tr_u, d_u = run(w0 * 3.0 * j)
 
-    def recovery(d: np.ndarray) -> float:
-        after = d[kick_t:]
-        thr = 0.1 * after[:20].max()
-        idx = np.where(after[3:] < thr)[0]
-        if len(idx) and after[-1] < thr:
-            return float((idx[0] + 3) * DT)
-        return float(len(after) * DT)
+    time_c, observed_c, threshold_c = _sustained_recovery(d_c[kick_t:])
+    time_u, observed_u, threshold_u = _sustained_recovery(d_u[kick_t:])
 
     proj_a, proj_b, pproj = pca_projection(tr_c, tr_u, np.vstack([pats, -pats]))
-    restored = d_c[-1] < 0.2
+    restored = observed_c and d_c[-1] < 0.2
     return SimResult(
         preset=spec,
         params=p,
@@ -792,11 +802,18 @@ def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
         curves={"distance_crystallized": d_c, "distance_untrained": d_u},
         metrics={
             "phi_mip": phi_mip(tr_c[:kick_t] + 0.02 * rng.normal(0, 1, (kick_t, n))),
-            "recovery_time_crystallized": recovery(d_c),
-            "recovery_time_untrained": recovery(d_u),
+            "recovery_time_crystallized": time_c,
+            "recovery_time_untrained": time_u,
+            "recovery_observed_crystallized": observed_c,
+            "recovery_observed_untrained": observed_u,
+            "recovery_threshold_crystallized": threshold_c,
+            "recovery_threshold_untrained": threshold_u,
+            "observation_span": (steps - 1 - kick_t) * DT,
+            "kick_time": kick_t * DT,
             "return_distance_crystallized": float(d_c[-1]),
             "return_distance_untrained": float(d_u[-1]),
-            "perturbation_displacement": float(max(d_c[kick_t:].max(), d_u[kick_t:].max())),
+            "perturbation_displacement": float(np.linalg.norm(impulse) / np.sqrt(n)),
+            "peak_target_distance": float(max(d_c[kick_t:].max(), d_u[kick_t:].max())),
         },
         regime="BASIN RESTORED" if restored else "BASIN SHIFTED",
         labels={"a": "CRYSTALLIZED", "b": "UNTRAINED"},
@@ -840,9 +857,16 @@ def telemetry(res: SimResult) -> dict:
         "parameters": {k: round(float(v), 6) for k, v in res.params.items()},
         "regime": res.regime,
     }
-    out.update({k: round(float(v), 6) for k, v in res.metrics.items()})
+    out.update({k: v if isinstance(v, bool) else round(float(v), 6) for k, v in res.metrics.items()})
+    if res.preset.kind == "perturb":
+        out["kick_index"] = int(res.extra["kick_index"])
+        for label in ("crystallized", "untrained"):
+            if not out["recovery_observed_" + label]:
+                out["recovery_time_" + label] = None
     if res.sweep_x is not None:
-        out["sweep_x"] = [round(float(v), 4) for v in res.sweep_x]
+        out["sweep_x"] = res.sweep_x.tolist()
+        if res.preset.kind == "phi-sweep":
+            out["phi_peak_coupling"] = res.metrics["phi_peak_coupling"]
         for k, v in res.sweep.items():
             out["sweep_" + k] = [round(float(x), 6) for x in v]
     return out
@@ -853,6 +877,10 @@ def trajectory_json(res: SimResult, max_points: int = 400) -> dict:
     if max_points < 2:
         raise ValueError("max_points must be at least two to include both endpoints")
     indices = np.linspace(0, len(res.t) - 1, min(max_points, len(res.t)), dtype=int)
+    if "kick_index" in res.extra and len(indices) >= 3:
+        # Keep the impulse itself even in a sparse export. Never move endpoints.
+        kick = int(res.extra["kick_index"])
+        indices[1 + np.argmin(np.abs(indices[1:-1] - kick))] = kick
     data = telemetry(res)
     data["sample_indices"] = indices.tolist()
     data["t"] = [round(float(v), 4) for v in res.t[indices]]

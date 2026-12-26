@@ -415,7 +415,7 @@ def _right_panel(img, box, p: PresetSpec, res: SimResult, s: float, progress: fl
         _line(d, ax, t, ci, acc, max(2, int(3 * s)), progress)
         _legend(d, x0 + 50 * s, y0 + 52 * s, [("INTEGRATED", acc), ("MODULAR", AMBER)], s)
     else:
-        _panel(d, box, "DISTANCE TO ATTRACTOR AFTER IMPULSE PERTURBATION", s)
+        _panel(d, box, "RMS DISTANCE TO THE TARGET PATTERN PAIR", s)
         dc, du = res.curves["distance_crystallized"], res.curves["distance_untrained"]
         top = max(float(dc.max()), float(du.max())) * 1.2 + 1e-6
         ax = Axes((x0 + 44 * s, y0 + 40 * s, x1 - 16 * s, y1 - 34 * s), (0, float(t[-1])), (0, top))
@@ -453,8 +453,13 @@ def _hud_items(res: SimResult) -> list[tuple[str, str]]:
     if k == "modular":
         return [("UNITS", "16"), ("Phi INTEG.", _fmt(m["phi_integrated"])),
                 ("Phi MODULAR", _fmt(m["phi_modular"])), ("DIM INTEG.", _fmt(m["dimensionality_integrated"]))]
-    return [("UNITS", "16"), ("RECOV. CRYST.", _fmt(m["recovery_time_crystallized"])),
-            ("RECOV. UNTR.", _fmt(m["recovery_time_untrained"])),
+    def recovery(label):
+        if not m["recovery_observed_" + label]:
+            return "> " + _fmt(m["observation_span"])
+        return _fmt(m["recovery_time_" + label])
+
+    return [("UNITS", "16"), ("RECOV. CRYST.", recovery("crystallized")),
+            ("RECOV. UNTR.", recovery("untrained")),
             ("RETURN DIST.", _fmt(m["return_distance_crystallized"]))]
 
 
