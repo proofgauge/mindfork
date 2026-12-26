@@ -22,6 +22,7 @@ _HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>mindfork Studio - Attractor Dynamics &amp; Integrated Information</title>
 <style>
+:root { color-scheme: dark; }
 :root{--bg:#05060a;--panel:#0b0d15;--border:#232a3a;--text:#e8ecf4;--muted:#8a94a8;--accent:#40e0f0}
 *{box-sizing:border-box}
 body{margin:0;font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
