@@ -90,6 +90,31 @@ pytest
 - S. Dehaene, M. Kerszberg, J.-P. Changeux (1998). A neuronal model of a global workspace in effortful cognitive tasks. *PNAS*.
 - A. B. Barrett, A. K. Seth (2011). Practical measures of integrated information for time-series data. *PLoS Computational Biology*.
 
+## Check the integration proxy on a known case
+
+```python
+import math
+import numpy as np
+from mindfork.dynamics import phi_from_covariances
+
+r = 0.7
+cross = np.array([[0, r], [r, 0]])
+phi, scores, index = phi_from_covariances(np.eye(2), np.eye(2), cross)
+assert len(scores) == 1 and index == 0
+assert math.isclose(phi, -math.log1p(-r*r))  # 0.6733445533 nats
+```
+
+The two present variables are independent, as are the two future variables. Each predicts only its partner at the next step. There is one equal split and the joint conditional covariance is (1 − r²) times the identity. Its determinant gives the independent check above.
+
+`balanced_bipartitions` requires an even number of units. It returns up to the requested count, capped at the number of distinct equal splits after identifying complements. The normalization denominator is `max(1, N/2 - 1)`. The default 16-unit experiment samples 16 cuts and therefore reports a minimum over that set only. This is a Gaussian network statistic. It cannot establish consciousness.
+
+```bash
+python -m mindfork simulate --preset integrated-info-phi-sweep --seed 23 --trajectory -o build/sweep.json
+python -m pytest -q tests/test_partitions.py
+```
+
+The export records the seed, partition count and up to 400 time indices including the first and last sample. The same indices select every trajectory, projection and time curve. The independent coupling sweep keeps its own axis.
+
 ## License
 
 MIT (c) 2026 proofgauge

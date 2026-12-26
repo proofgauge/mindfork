@@ -17,7 +17,9 @@ evaluation takes well under a millisecond.
 from __future__ import annotations
 
 import functools
+import math
 from dataclasses import dataclass, field
+from itertools import combinations
 
 import numpy as np
 
@@ -56,6 +58,7 @@ class SimResult:
     regime: str = ""
     labels: dict[str, str] = field(default_factory=dict)
     extra: dict[str, np.ndarray] = field(default_factory=dict)
+    seed: int | None = None
 
 
 # --------------------------------------------------------------------------- helpers
@@ -160,24 +163,29 @@ def balanced_bipartitions(n: int = N_UNITS, count: int = N_PARTITIONS) -> np.nda
     evenly strided interleaved cuts, giving a representative sample of the
     bipartition space at negligible cost.
     """
+    if n < 2 or n % 2 or count < 1:
+        raise ValueError("need an even number of units >= 2 and a positive partition count")
+    half = n // 2
+    # Each cut and its complement are equivalent. Fix unit zero in A for counting.
+    target = min(count, math.comb(n - 1, half - 1))
     masks: list[np.ndarray] = []
+    keys: set[bytes] = set()
 
     def add(idx) -> None:
         m = np.zeros(n, bool)
         m[list(idx)] = True
-        for old in masks:
-            if np.array_equal(old, m) or np.array_equal(old, ~m):
-                return
-        masks.append(m)
+        key = (m if m[0] else ~m).tobytes()
+        if key not in keys:
+            masks.append(m)
+            keys.add(key)
 
-    q = n // 4
-    mods = [list(range(i * q, (i + 1) * q)) for i in range(4)]
-    add(mods[0] + mods[1])
-    add(mods[0] + mods[2])
-    add(mods[0] + mods[3])
-    half = n // 2
+    if n % 4 == 0:
+        q = n // 4
+        mods = [list(range(i * q, (i + 1) * q)) for i in range(4)]
+        for other in mods[1:]:
+            add(mods[0] + other)
     stride = 1
-    while len(masks) < count and stride < 4 * n:
+    while len(masks) < target and stride < n:
         for off in range(stride):
             order = [(off + i * stride) % n for i in range(n)]
             seen: list[int] = []
@@ -186,17 +194,26 @@ def balanced_bipartitions(n: int = N_UNITS, count: int = N_PARTITIONS) -> np.nda
                     seen.append(o)
             seen += [o for o in range(n) if o not in seen]
             add(seen[:half])
-            if len(masks) >= count:
+            if len(masks) >= target:
                 break
         stride += 1
-    arr = np.array(masks[:count])
-    arr.setflags(write=False)
-    return arr
+    # Striding alone misses valid splits on small networks.
+    if len(masks) < target:
+        for rest in combinations(range(1, n), half - 1):
+            add((0, *rest))
+            if len(masks) == target:
+                break
+    # The cache shares this table across experiments. Back it with immutable bytes.
+    return np.frombuffer(np.asarray(masks[:target]).tobytes(), dtype=bool).reshape(target, n)
 
 
 def lag_covariances(traj: np.ndarray, reg: float = 1e-4):
     """Standardised lag-1 covariances (S_past, S_future, C_lag) of a trajectory (T, N)."""
     x = np.asarray(traj, float)
+    if x.ndim != 2 or len(x) < 3 or not np.isfinite(x).all():
+        raise ValueError("expected a finite T by N trajectory with at least three samples")
+    if not math.isfinite(reg) or reg < 0:
+        raise ValueError("covariance regularization must be finite and nonnegative")
     x = (x - x.mean(0)) / (x.std(0) + 1e-9)
     xp, xf = x[:-1], x[1:]
     n = x.shape[1]
@@ -211,7 +228,6 @@ def lag_covariances(traj: np.ndarray, reg: float = 1e-4):
 def _subset_mi(joint: np.ndarray, n: int, masks: np.ndarray) -> np.ndarray:
     """Gaussian lag mutual information I(S_t ; S_t+1) for each subset mask (P, n)."""
     p_count = masks.shape[0]
-    masks.sum(1)
     out = np.empty(p_count)
     for r in range(p_count):
         idx = np.where(masks[r])[0]
@@ -250,9 +266,18 @@ def phi_from_covariances(sp: np.ndarray, sf: np.ndarray, c: np.ndarray) -> tuple
 
     Returns (phi, integration per bipartition, index of the MIP).
     """
+    sp, sf, c = (np.asarray(block, dtype=float) for block in (sp, sf, c))
+    if sp.ndim != 2 or sp.shape[0] != sp.shape[1] or sp.shape != sf.shape or c.shape != sp.shape:
+        raise ValueError("lag covariance blocks must be square and of equal size")
     n = sp.shape[0]
-    joint = np.block([[sp, c], [c.T, sf]])
     masks = balanced_bipartitions(n)
+    joint = np.block([[sp, c], [c.T, sf]])
+    if not np.isfinite(joint).all() or not np.allclose(joint, joint.T, atol=1e-12, rtol=1e-10):
+        raise ValueError("joint covariance must be finite and symmetric")
+    try:
+        np.linalg.cholesky(joint)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("joint covariance must be positive definite, check regularization") from exc
     whole = float(_subset_mi(joint, n, np.ones((1, n), bool))[0])
     part = _subset_mi(joint, n, masks) + _subset_mi(joint, n, ~masks)
     si = np.maximum(whole - part + _future_mi(sf, masks), 0.0)
@@ -268,13 +293,13 @@ def phi_mip(traj: np.ndarray) -> float:
 def rolling_phi(traj: np.ndarray, win: int, n_eval: int = 12) -> np.ndarray:
     """Windowed Phi_MI evaluated at n_eval points and interpolated to every sample."""
     total = len(traj)
-    min_len = max(40, 3 * traj.shape[1])
-    idx = np.unique(np.linspace(min_len, total - 1, n_eval).astype(int))
+    if win < 3 or total < 3 or n_eval < 2:
+        raise ValueError("need at least three samples, a window >= 3 and two evaluations")
+    min_len = min(win, total, max(40, 3 * traj.shape[1]))
+    idx = np.unique(np.linspace(min_len - 1, total - 1, n_eval).astype(int))
     vals = []
     for i in idx:
-        seg = traj[max(0, i - win) : i + 1]
-        if len(seg) < min_len:
-            seg = traj[: min(total, min_len)]
+        seg = traj[max(0, i + 1 - win) : i + 1]
         vals.append(phi_mip(seg))
     return np.interp(np.arange(total), idx, vals)
 
@@ -797,7 +822,10 @@ def simulate(
     """Run one preset experiment and return its SimResult."""
     spec = get_preset(preset_id)
     p = _params(spec, overrides)
-    return _RUNNERS[spec.kind](spec, p, spec.seed if seed is None else int(seed))
+    actual_seed = spec.seed if seed is None else int(seed)
+    result = _RUNNERS[spec.kind](spec, p, actual_seed)
+    result.seed = actual_seed
+    return result
 
 
 def telemetry(res: SimResult) -> dict:
@@ -805,6 +833,8 @@ def telemetry(res: SimResult) -> dict:
     out: dict = {
         "preset": res.preset.preset_id,
         "title": res.preset.title,
+        "seed": res.seed,
+        "partitions": len(balanced_bipartitions(res.traj_a.shape[1])),
         "n_units": int(res.traj_a.shape[1]),
         "steps": int(res.traj_a.shape[0]),
         "parameters": {k: round(float(v), 6) for k, v in res.params.items()},
@@ -820,18 +850,21 @@ def telemetry(res: SimResult) -> dict:
 
 def trajectory_json(res: SimResult, max_points: int = 400) -> dict:
     """Down-sampled trajectories and curves for JSON export."""
-    stride = max(1, len(res.t) // max_points)
+    if max_points < 2:
+        raise ValueError("max_points must be at least two to include both endpoints")
+    indices = np.linspace(0, len(res.t) - 1, min(max_points, len(res.t)), dtype=int)
     data = telemetry(res)
-    data["t"] = [round(float(v), 4) for v in res.t[::stride]]
-    data["trajectory_a"] = np.round(res.traj_a[::stride], 4).tolist()
+    data["sample_indices"] = indices.tolist()
+    data["t"] = [round(float(v), 4) for v in res.t[indices]]
+    data["trajectory_a"] = np.round(res.traj_a[indices], 4).tolist()
     if res.traj_b is not None and len(res.traj_b) == len(res.t):
-        data["trajectory_b"] = np.round(res.traj_b[::stride], 4).tolist()
+        data["trajectory_b"] = np.round(res.traj_b[indices], 4).tolist()
     if "proj_a" in res.extra:
-        data["pca_a"] = np.round(res.extra["proj_a"][::stride], 4).tolist()
+        data["pca_a"] = np.round(res.extra["proj_a"][indices], 4).tolist()
     if res.extra.get("proj_b") is not None:
-        data["pca_b"] = np.round(res.extra["proj_b"][::stride], 4).tolist()
+        data["pca_b"] = np.round(res.extra["proj_b"][indices], 4).tolist()
     data["curves"] = {
-        k: [round(float(v), 5) for v in np.asarray(c)[::stride]] for k, c in res.curves.items()
+        k: [round(float(v), 5) for v in np.asarray(c)[indices]] for k, c in res.curves.items()
     }
     return data
 
