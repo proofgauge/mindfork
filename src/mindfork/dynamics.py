@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass, field
-from itertools import combinations
+from itertools import combinations, islice
 
 import numpy as np
 
@@ -392,14 +392,15 @@ def hebbian_run(
 
 
 def relax(x0: np.ndarray, w: np.ndarray, steps: int = 150) -> np.ndarray:
-    """Relax a batch of states (B, N) on the autonomous rate network with weights w."""
+    """Relax probes (B, N) for one weight matrix or a stack of snapshots."""
     x = np.array(x0, float)
+    wt = w.swapaxes(-1, -2)
+
+    def rhs(y):
+        return (-y + np.tanh(y @ wt)) / TAU
+
     for _ in range(steps):
-        k1 = (-x + np.tanh(x @ w.T)) / TAU
-        k2 = (-(x + 0.5 * DT * k1) + np.tanh((x + 0.5 * DT * k1) @ w.T)) / TAU
-        k3 = (-(x + 0.5 * DT * k2) + np.tanh((x + 0.5 * DT * k2) @ w.T)) / TAU
-        k4 = (-(x + DT * k3) + np.tanh((x + DT * k3) @ w.T)) / TAU
-        x = x + DT * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
+        x = rk4_step(x, rhs, DT)
     return x
 
 
@@ -439,6 +440,14 @@ def workspace_matrix(coupling: float = 1.0) -> np.ndarray:
     return w
 
 
+def _workspace_step(x: np.ndarray, w: np.ndarray, drive: np.ndarray) -> np.ndarray:
+    # Keep the same matrix-vector product for an individual state and for a batch.
+    def rhs(y):
+        return -y + _ws_sig((w @ y[..., None])[..., 0] + drive)
+
+    return np.clip(rk4_step(x, rhs, 0.1), 0.0, 1.0)
+
+
 def workspace_trace(
     gain: float,
     coupling: float = 1.0,
@@ -452,15 +461,12 @@ def workspace_trace(
     w = workspace_matrix(coupling)
     x = np.zeros(w.shape[0])
     out = np.empty((steps, w.shape[0]))
-    dt = 0.1
     z = noise * rng.normal(0.0, 1.0, (steps, w.shape[0])) if noise > 0 else np.zeros((steps, w.shape[0]))
     for k in range(steps):
         drive = np.zeros(w.shape[0])
         if stim[0] <= k < stim[1]:
             drive[:WS_SIZE] = gain
-        dd = drive + z[k]
-        x = rk4_step(x, lambda y, d=dd: -y + _ws_sig(w @ y + d), dt)
-        x = np.clip(x, 0.0, 1.0)
+        x = _workspace_step(x, w, drive + z[k])
         out[k] = x
     return out
 
@@ -468,12 +474,23 @@ def workspace_trace(
 def workspace_sweep(coupling: float, gains: np.ndarray) -> np.ndarray:
     """Steady workspace activity for each stimulus gain (the ignition curve)."""
     n_sens = WS_MODULES * WS_SIZE
-    return np.array(
-        [
-            workspace_trace(g, coupling, steps=320, stim=(60, 320))[-40:, n_sens:].mean()
-            for g in gains
-        ]
-    )
+    w = workspace_matrix(coupling)
+    responses = []
+    remaining = iter(gains)
+    # Each independent trace has the same 60-step baseline and 260 driven steps.
+    # Limit the batch size even for long user-defined sweeps.
+    while batch := list(islice(remaining, 64)):
+        x = np.zeros((len(batch), w.shape[0]))
+        drive = np.zeros_like(x)
+        tail = np.empty((len(batch), 40, w.shape[0] - n_sens))
+        for k in range(320):
+            if k == 60:
+                drive[:, :WS_SIZE] = np.asarray(batch).reshape(len(batch), -1)
+            x = _workspace_step(x, w, drive)
+            if k >= 280:
+                tail[:, k - 280] = x[:, n_sens:]
+        responses.extend(sample.mean() for sample in tail)
+    return np.array(responses)
 
 
 def ignition_threshold(gains: np.ndarray, resp: np.ndarray) -> float:
@@ -506,15 +523,13 @@ def _twin(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
 
     probes = rng.normal(0.0, 0.5, (16, n))
 
-    def basin(wax: np.ndarray, wbx: np.ndarray):
-        ea, eb = relax(probes, wax * j), relax(probes, wbx * j)
-        return float(np.mean(np.linalg.norm(ea - eb, axis=1)) / (2.0 * np.sqrt(n))), ea, eb
-
-    sep = np.zeros(len(ta))
     stride = 10
-    for i in range(0, len(ta), stride):
-        sep[i : i + stride] = basin(snaps_a[i], snaps_b[i])[0]
-    basin_final, end_a, end_b = basin(wa, wb)
+    # Probe every tenth recorded state and the separate final weights in one batch.
+    ea = relax(probes, np.stack(snaps_a[::stride] + [wa]) * j)
+    eb = relax(probes, np.stack(snaps_b[::stride] + [wb]) * j)
+    separation = np.linalg.norm(ea - eb, axis=-1).mean(axis=-1) / (2.0 * np.sqrt(n))
+    sep = np.repeat(separation[:-1], stride)[:len(ta)]
+    basin_final, end_a, end_b = float(separation[-1]), ea[-1], eb[-1]
     wdiv = np.linalg.norm(np.array(snaps_a) - np.array(snaps_b), axis=(1, 2)) / (
         np.linalg.norm(snaps_a, axis=(1, 2)) + np.linalg.norm(snaps_b, axis=(1, 2)) + 1e-9
     )

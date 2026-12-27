@@ -62,10 +62,46 @@ mindfork studio --port 8765
 
 Common overrides: `--coupling`, `--plasticity`, `--gain`, `--noise`, `--seed`.
 
+### Export a sequence of stills from one synthetic run
+
+Keep the preset and seed fixed. Use `render --progress` to reveal the
+first point, part of the curves or the entire plot. For example, these
+commands create two stills and one matching trajectory file.
+
+```sh
+mindfork render --seed 23 --progress 0.25 -o build/quarter.png
+mindfork render --seed 23 --progress 1 -o build/final.png
+mindfork simulate --seed 23 --trajectory -o build/run.json
+```
+
+The fraction runs from 0 to 1, with 1 as the default. Each curve uses
+the nearest sample between its first and last indices. Curves with
+different sample counts advance independently. The fraction controls
+the drawing only. The axes, reference markers and summary describe the
+full run. A partial PNG is labelled accordingly. The JSON still covers
+the entire run, including both endpoints. For quick checks, use
+`mindfork simulate --seed 23 -o -` to write the summary to stdout.
+
+Use 960 × 600 or larger for text. Thumbnails are reduced from a larger
+layout. Extra-wide canvases include margins so the plots retain their
+shape. Use `.png` for stills and sheets, `.gif` for the demo and
+`.json` for data. A conflicting extension or a symbolic link at the
+output name is rejected. Exports write a temporary file beside the
+destination and replace the previous file only after a successful
+write. Leave room for both files and avoid simultaneous writers.
+
 ## Studio
 
 `mindfork studio` starts a dark local web UI with a preset selector and sliders for recurrent
 coupling, Hebbian plasticity, input gain and noise, plus one-click PNG and JSON export.
+
+Choose a preset to load its slider positions and seed immediately.
+On the first preset, set **Random seed** to 23 and **Curve reveal** to
+25% to match `quarter.png` above. **Export PNG** uses the selected
+fraction. **Export JSON** keeps the full trajectory. Compute time is the
+elapsed time for the summary request, separate from the plot's time axis.
+The local PNG endpoint accepts the same fraction as the CLI, for example
+`/api/render.png?seed=23&progress=0.25`.
 
 ## Python API
 
@@ -147,18 +183,37 @@ MIT (c) 2026 proofgauge
 Run `mindfork studio` and open the local URL printed by the command.
 The preview, readings and downloads update together. During an update the
 links are unavailable, so a slow response for an earlier slider position
-cannot export the wrong result. Reset the preset to retry after an error.
-On narrow screens, the preview follows the controls.
+cannot export the wrong result. **Retry preview** keeps the current edits
+after an error. **Reset to Preset** restores the original controls, seed
+and full plot. On narrow screens, use **Settings** and **Preview** to
+move between sections.
 
-Run `python -m pytest -q tests/test_studio_page.py` with Node.js on PATH
-to check the JavaScript served by Python as well as input validation.
+Run `python -m pytest -q tests/test_studio_page.py tests/test_preview_export.py`
+with Node.js on PATH to check the served script, layout, file protection
+and matching CLI and Studio frames.
 
 To check the layout locally, start `mindfork studio` on the loopback address.
-With Node.js, Playwright and Chromium installed, run the command below in a
+With Node.js, Playwright and the chosen browser installed, run a command below in a
 second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
-The test checks the actual page at eight widths from 320 to 1280 pixels.
-Playwright is only needed for this test.
+The test checks eight widths from 320 to 1280 pixels, editing, retry,
+reset and the actual PNG and JSON files. Chromium is the default and
+accepts `CHROMIUM_PATH`. Playwright is only needed for this test.
 
 ```sh
 node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=webkit node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=firefox node tests/check-studio.cjs "$STUDIO_URL"
 ```
+
+### Comparing independent trials
+
+The twin example evaluates the same 16 probes at every tenth saved state
+and once more at the final weights. Each probe runs for all 150 steps.
+The workspace sweep processes up to 64 gains together and averages the
+last 40 of 320 steps for each gain. Changing the batch size does not change
+the time step, the number of probes or the gain grid. As with other
+floating-point calculations, small differences can occur between platforms.
+
+Run `python -m pytest -q tests/test_batched_trials.py` to compare batches
+with individual integrations, including the transition from one batch to
+the next.

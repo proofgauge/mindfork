@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from mindfork._output import staged_output
 from mindfork.dynamics import SimOverrides, SimResult, simulate
 from mindfork.presets import PresetSpec, list_presets
 
@@ -52,7 +54,16 @@ def _font(size: float, bold: bool = False, mono: bool = False) -> ImageFont.Free
 def _panel(d: ImageDraw.ImageDraw, box, title: str, s: float) -> None:
     d.rounded_rectangle(box, radius=int(8 * s), fill=PANEL, outline=BORDER, width=1)
     if title:
-        d.text((box[0] + 12 * s, box[1] + 9 * s), title, fill=MUTED, font=_font(11 * s, bold=True))
+        font = _fit_bold(d, title, 11 * s, box[2] - box[0] - 24 * s)
+        d.text((box[0] + 12 * s, box[1] + 9 * s), title, fill=MUTED, font=font)
+
+
+def _fit_bold(d, text, size, available):
+    for px in range(max(6, round(size)), 5, -1):
+        font = _font(px, bold=True)
+        if d.textlength(text, font=font) <= available:
+            return font
+    return font
 
 
 def _accent(p: PresetSpec) -> tuple[int, int, int]:
@@ -90,7 +101,7 @@ def _nice(v: float) -> str:
     if abs(v) >= 100:
         return f"{v:.0f}"
     if abs(v) >= 10:
-        return f"{v:.0f}"
+        return f"{v:.2f}".rstrip("0").rstrip(".")
     if abs(v) >= 1:
         return f"{v:.1f}"
     return f"{v:.2f}"
@@ -116,10 +127,12 @@ def _frame(d, ax: Axes, s: float, xlabel: str, ylabel: str, xticks=4, yticks=4) 
 
 
 def _line(d, ax: Axes, xs, ys, color, width: int, upto: float = 1.0) -> None:
-    n = max(2, round(len(xs) * min(max(upto, 0.0), 1.0)))
+    n = _prefix(len(xs), upto)
     pts = ax.pts(np.asarray(xs)[:n], np.asarray(ys)[:n])
     if len(pts) >= 2:
         d.line(pts, fill=color, width=width, joint="curve")
+    elif pts:
+        d.point(pts[0], fill=color)
 
 
 def _legend(d, x, y, items, s: float) -> None:
@@ -143,7 +156,10 @@ def _limits(values, pad=0.08, floor_zero=False):
 
 
 def _prefix(n: int, progress: float) -> int:
-    return max(2, round(n * min(max(progress, 0.0), 1.0)))
+    """Include the nearest sample between the first and last indices."""
+    if n < 1:
+        return 0
+    return 1 + round((n - 1) * min(max(progress, 0.0), 1.0))
 
 
 # --------------------------------------------------------------------------- left panels
@@ -158,8 +174,9 @@ def _phase_panel(img, box, p: PresetSpec, res: SimResult, s: float, progress: fl
     }
     _panel(d, box, titles.get(p.kind, "STATE-SPACE PROJECTION"), s)
     x0, y0, x1, y1 = box
-    side = min(x1 - x0 - 70 * s, y1 - y0 - 80 * s)
-    cx, cy = (x0 + x1) / 2 + 12 * s, (y0 + y1) / 2 + 14 * s
+    # Keep a separate line for the horizontal ticks, axis name and legend.
+    side = min(x1 - x0 - 70 * s, y1 - y0 - 100 * s)
+    cx, cy = (x0 + x1) / 2 + 12 * s, (y0 + y1) / 2 - 9 * s
     pa = res.extra["proj_a"]
     pb = res.extra.get("proj_b")
     allp = [pa] + ([pb] if pb is not None else [])
@@ -182,8 +199,7 @@ def _phase_panel(img, box, p: PresetSpec, res: SimResult, s: float, progress: fl
         m = (sy - sx) / 2
         xlim = (xlim[0] - m, xlim[1] + m)
     ax = Axes((cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2), xlim, ylim)
-    _frame(d, ax, s, "PC 1", "", xticks=4, yticks=4)
-    d.text((ax.x0 - 30 * s, (ax.y0 + ax.y1) / 2), "PC 2", fill=MUTED, font=_font(9 * s), anchor="mm")
+    _frame(d, ax, s, "PC 1", "PC 2", xticks=4, yticks=4)
     acc = _accent(p)
     col_b = AMBER if p.kind != "perturb" else ROSE
     n = _prefix(len(pa), progress)
@@ -196,13 +212,13 @@ def _phase_panel(img, box, p: PresetSpec, res: SimResult, s: float, progress: fl
             continue
         hx, hy = float(ax.px(proj[n - 1, 0])), float(ax.py(proj[n - 1, 1]))
         d.ellipse([hx - r, hy - r, hx + r, hy + r], fill=col, outline=TEXT)
-    if progress >= 0.999 and "endpoints_a" in res.extra:
+    if progress == 1 and "endpoints_a" in res.extra:
         for key, col in (("endpoints_a", acc), ("endpoints_b", col_b)):
             for ex, ey in res.extra[key]:
                 ex, ey = float(ax.px(ex)), float(ax.py(ey))
                 rr = 5 * s
                 d.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], outline=col, width=max(1, int(2 * s)))
-    if "endpoints_final" in res.extra and progress >= 0.999:
+    if "endpoints_final" in res.extra and progress == 1:
         for ex, ey in res.extra["endpoints_initial"]:
             ex, ey = float(ax.px(ex)), float(ax.py(ey))
             rr = 3 * s
@@ -302,8 +318,8 @@ def _workspace_panel(img, box, p: PresetSpec, res: SimResult, s: float, progress
         v = v / (np.linalg.norm(v) + 1e-9)
         lab = c + v * 20 * s
         d.text(tuple(lab), name, fill=colors[4 * m], font=f, anchor="mm")
-    g = res.metrics["gain_supra"] if progress > 0.0 else 0.0
-    stim_on = 60 <= (n - 1) * (len(res.t) / max(len(res.traj_a), 1)) < 260
+    g = res.metrics["gain_supra"]
+    stim_on = 6.0 <= res.t[_prefix(len(res.t), progress) - 1] < 26.0
     d.text((x0 + 12 * s, y1 - 14 * s),
            f"stimulus gain  sub {res.metrics['gain_sub']:.2f}  /  supra {g:.2f}   ·   "
            f"stimulus {'ON' if stim_on else 'off'}",
@@ -470,14 +486,30 @@ def render_frame(
     progress: float = 1.0,
 ) -> Image.Image:
     """Render one preset result as a dark dashboard image."""
+    if width <= 0 or height <= 0:
+        raise ValueError("Image dimensions must be positive")
+    if not math.isfinite(progress):
+        raise ValueError("Progress must be finite")
+    progress = min(max(progress, 0.0), 1.0)
+    if width < 640 or 16 * height < 9 * width:
+        # Render text before reducing a thumbnail. Wide canvases need enough
+        # vertical space for both plot panels, axes and legends.
+        layout_w = max(960, min(width, 16 * height // 9))
+        layout_h = max((9 * layout_w + 15) // 16, min(960, round(layout_w * height / width)))
+        full = render_frame(res, layout_w, layout_h, progress)
+        return ImageOps.pad(full, (width, height), method=Image.Resampling.LANCZOS, color=BG)
     p = res.preset
     s = width / 960.0
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
-    d.text((18 * s, 12 * s), "mindfork", fill=TEXT, font=_font(22 * s, bold=True))
-    d.text((124 * s, 19 * s),
+    brand = _font(22 * s, bold=True)
+    d.text((18 * s, 12 * s), "mindfork", fill=TEXT, font=brand)
+    d.text((30 * s + d.textlength("mindfork", font=brand), 19 * s),
            "recurrent attractors · Hebbian plasticity · global workspace · integrated information",
            fill=MUTED, font=_font(11 * s))
+    if progress < 1:
+        note = f"CURVES {progress:.1%}  ·  FULL-RUN SUMMARY"
+        d.text((width - 18 * s, 19 * s), note, fill=CYAN, font=_font(11 * s, bold=True), anchor="ra")
     d.text((18 * s, 42 * s), p.title, fill=_accent(p), font=_font(15 * s, bold=True))
     sub = p.subtitle
     fsub = _font(11 * s)
@@ -500,7 +532,8 @@ def render_frame(
     d.rounded_rectangle([sx0, hy0, hx1, hy1], radius=int(6 * s), fill=PANEL, outline=col,
                         width=max(1, int(2 * s)))
     d.text(((sx0 + hx1) / 2, hy0 + 12 * s), "REGIME", fill=MUTED, font=_font(9 * s, bold=True), anchor="mm")
-    d.text(((sx0 + hx1) / 2, hy0 + 30 * s), res.regime, fill=col, font=_font(14 * s, bold=True), anchor="mm")
+    status_font = _fit_bold(d, res.regime, 14 * s, status_w - 16 * s)
+    d.text(((sx0 + hx1) / 2, hy0 + 30 * s), res.regime, fill=col, font=status_font, anchor="mm")
     top = 140 * s
     left = (18 * s, top, width * 0.47, height - 16 * s)
     right = (width * 0.47 + 12 * s, top, width - 18 * s, height - 16 * s)
@@ -522,6 +555,13 @@ def render_preset(preset_id: str, width: int = 960, height: int = 600,
 
 def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
     """Render the 3 x 2 proof sheet covering all six presets."""
+    out = Path(output)
+    with staged_output(out, ".png") as pending:
+        _proof_sheet().save(pending, format="PNG")
+    return out
+
+
+def _proof_sheet() -> Image.Image:
     tw, th, pad, header, cols, rows = 960, 600, 16, 84, 3, 2
     sheet = Image.new("RGB", (cols * tw + (cols + 1) * pad, header + rows * th + (rows + 1) * pad), BG)
     d = ImageDraw.Draw(sheet)
@@ -539,10 +579,7 @@ def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
         y = header + pad + r * (th + pad)
         sheet.paste(tile, (x, y))
         ImageDraw.Draw(sheet).rectangle([x, y, x + tw - 1, y + th - 1], outline=(44, 52, 72), width=1)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out, format="PNG")
-    return out
+    return sheet
 
 
 def demo_frames(n: int = 36) -> list[Image.Image]:
@@ -562,11 +599,11 @@ def demo_frames(n: int = 36) -> list[Image.Image]:
 
 def render_demo_gif(output: str | Path = "docs/demo.gif") -> Path:
     """Render the 480 x 270, 10 fps demo GIF."""
-    imgs = demo_frames()
-    pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
     out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pal[0].save(out, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=False)
+    with staged_output(out, ".gif") as pending:
+        imgs = demo_frames()
+        pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
+        pal[0].save(pending, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=False)
     return out
 
 
