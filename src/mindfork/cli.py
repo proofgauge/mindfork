@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from mindfork._output import staged_output
 from mindfork.dynamics import SimOverrides, simulate, telemetry, trajectory_json
 from mindfork.presets import PRESET_ORDER, list_presets
 from mindfork.renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -27,12 +28,6 @@ def _overrides(args: argparse.Namespace) -> SimOverrides:
     )
 
 
-def _ensure_parent(path: str) -> Path:
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    return out
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mindfork",
@@ -48,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     _sim_args(p_ren)
     p_ren.add_argument("--width", type=int, default=960)
     p_ren.add_argument("--height", type=int, default=600)
+    p_ren.add_argument("--progress", type=float, default=1.0, help="Curve reveal fraction (0 to 1)")
     p_ren.add_argument("-o", "--output", required=True, help="Output PNG path")
 
     p_sim = sub.add_parser("simulate", help="Print or export simulation telemetry as JSON")
@@ -68,23 +64,37 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (ValueError, OSError, OverflowError) as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
+    if args.command == "render":
+        if not 0 <= args.progress <= 1:
+            raise ValueError("--progress must be between 0 and 1")
+        if args.width <= 0 or args.height <= 0:
+            raise ValueError("Image dimensions must be positive")
+    if args.command in ("render", "simulate"):
+        res = simulate(args.preset, _overrides(args), args.seed)
     if args.command == "list":
         for p in list_presets():
             print(f"{p.preset_id:30s} | {p.kind:10s} | N {p.n_units:2d} | {p.title}")
         return 0
     if args.command == "render":
-        res = simulate(args.preset, _overrides(args), args.seed)
-        img = render_frame(res, args.width, args.height)
-        out = _ensure_parent(args.output)
-        img.save(out, format="PNG")
+        out = Path(args.output)
+        with staged_output(out, ".png") as pending:
+            render_frame(res, args.width, args.height, progress=args.progress).save(pending, format="PNG")
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(res))}")
         return 0
     if args.command == "simulate":
-        res = simulate(args.preset, _overrides(args), args.seed)
-        text = json.dumps(trajectory_json(res) if args.trajectory else telemetry(res), indent=1)
-        if args.output:
-            _ensure_parent(args.output).write_text(text, encoding="utf-8")
+        text = json.dumps(trajectory_json(res) if args.trajectory else telemetry(res), indent=1, allow_nan=False)
+        if args.output and args.output != "-":
+            with staged_output(Path(args.output), ".json") as pending:
+                pending.write_text(text, encoding="utf-8")
             print(f"Wrote JSON: {args.output}")
         else:
             print(text)

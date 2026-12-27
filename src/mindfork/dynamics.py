@@ -17,7 +17,9 @@ evaluation takes well under a millisecond.
 from __future__ import annotations
 
 import functools
+import math
 from dataclasses import dataclass, field
+from itertools import combinations, islice
 
 import numpy as np
 
@@ -56,6 +58,7 @@ class SimResult:
     regime: str = ""
     labels: dict[str, str] = field(default_factory=dict)
     extra: dict[str, np.ndarray] = field(default_factory=dict)
+    seed: int | None = None
 
 
 # --------------------------------------------------------------------------- helpers
@@ -73,6 +76,10 @@ def _params(spec: PresetSpec, ov: SimOverrides | None) -> dict[str, float]:
             v = getattr(ov, k)
             if v is not None:
                 p[k] = float(v)
+    if not all(np.isfinite(v) for v in p.values()):
+        raise ValueError("model parameters must be finite")
+    if p["noise"] < 0 or (spec.kind == "phi-sweep" and p["coupling"] < 0):
+        raise ValueError("noise amplitudes and sweep coupling must be nonnegative")
     return p
 
 
@@ -160,24 +167,29 @@ def balanced_bipartitions(n: int = N_UNITS, count: int = N_PARTITIONS) -> np.nda
     evenly strided interleaved cuts, giving a representative sample of the
     bipartition space at negligible cost.
     """
+    if n < 2 or n % 2 or count < 1:
+        raise ValueError("need an even number of units >= 2 and a positive partition count")
+    half = n // 2
+    # Each cut and its complement are equivalent. Fix unit zero in A for counting.
+    target = min(count, math.comb(n - 1, half - 1))
     masks: list[np.ndarray] = []
+    keys: set[bytes] = set()
 
     def add(idx) -> None:
         m = np.zeros(n, bool)
         m[list(idx)] = True
-        for old in masks:
-            if np.array_equal(old, m) or np.array_equal(old, ~m):
-                return
-        masks.append(m)
+        key = (m if m[0] else ~m).tobytes()
+        if key not in keys:
+            masks.append(m)
+            keys.add(key)
 
-    q = n // 4
-    mods = [list(range(i * q, (i + 1) * q)) for i in range(4)]
-    add(mods[0] + mods[1])
-    add(mods[0] + mods[2])
-    add(mods[0] + mods[3])
-    half = n // 2
+    if n % 4 == 0:
+        q = n // 4
+        mods = [list(range(i * q, (i + 1) * q)) for i in range(4)]
+        for other in mods[1:]:
+            add(mods[0] + other)
     stride = 1
-    while len(masks) < count and stride < 4 * n:
+    while len(masks) < target and stride < n:
         for off in range(stride):
             order = [(off + i * stride) % n for i in range(n)]
             seen: list[int] = []
@@ -186,17 +198,26 @@ def balanced_bipartitions(n: int = N_UNITS, count: int = N_PARTITIONS) -> np.nda
                     seen.append(o)
             seen += [o for o in range(n) if o not in seen]
             add(seen[:half])
-            if len(masks) >= count:
+            if len(masks) >= target:
                 break
         stride += 1
-    arr = np.array(masks[:count])
-    arr.setflags(write=False)
-    return arr
+    # Striding alone misses valid splits on small networks.
+    if len(masks) < target:
+        for rest in combinations(range(1, n), half - 1):
+            add((0, *rest))
+            if len(masks) == target:
+                break
+    # The cache shares this table across experiments. Back it with immutable bytes.
+    return np.frombuffer(np.asarray(masks[:target]).tobytes(), dtype=bool).reshape(target, n)
 
 
 def lag_covariances(traj: np.ndarray, reg: float = 1e-4):
     """Standardised lag-1 covariances (S_past, S_future, C_lag) of a trajectory (T, N)."""
     x = np.asarray(traj, float)
+    if x.ndim != 2 or len(x) < 3 or not np.isfinite(x).all():
+        raise ValueError("expected a finite T by N trajectory with at least three samples")
+    if not math.isfinite(reg) or reg < 0:
+        raise ValueError("covariance regularization must be finite and nonnegative")
     x = (x - x.mean(0)) / (x.std(0) + 1e-9)
     xp, xf = x[:-1], x[1:]
     n = x.shape[1]
@@ -211,7 +232,6 @@ def lag_covariances(traj: np.ndarray, reg: float = 1e-4):
 def _subset_mi(joint: np.ndarray, n: int, masks: np.ndarray) -> np.ndarray:
     """Gaussian lag mutual information I(S_t ; S_t+1) for each subset mask (P, n)."""
     p_count = masks.shape[0]
-    masks.sum(1)
     out = np.empty(p_count)
     for r in range(p_count):
         idx = np.where(masks[r])[0]
@@ -250,9 +270,18 @@ def phi_from_covariances(sp: np.ndarray, sf: np.ndarray, c: np.ndarray) -> tuple
 
     Returns (phi, integration per bipartition, index of the MIP).
     """
+    sp, sf, c = (np.asarray(block, dtype=float) for block in (sp, sf, c))
+    if sp.ndim != 2 or sp.shape[0] != sp.shape[1] or sp.shape != sf.shape or c.shape != sp.shape:
+        raise ValueError("lag covariance blocks must be square and of equal size")
     n = sp.shape[0]
-    joint = np.block([[sp, c], [c.T, sf]])
     masks = balanced_bipartitions(n)
+    joint = np.block([[sp, c], [c.T, sf]])
+    if not np.isfinite(joint).all() or not np.allclose(joint, joint.T, atol=1e-12, rtol=1e-10):
+        raise ValueError("joint covariance must be finite and symmetric")
+    try:
+        np.linalg.cholesky(joint)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("joint covariance must be positive definite, check regularization") from exc
     whole = float(_subset_mi(joint, n, np.ones((1, n), bool))[0])
     part = _subset_mi(joint, n, masks) + _subset_mi(joint, n, ~masks)
     si = np.maximum(whole - part + _future_mi(sf, masks), 0.0)
@@ -268,13 +297,13 @@ def phi_mip(traj: np.ndarray) -> float:
 def rolling_phi(traj: np.ndarray, win: int, n_eval: int = 12) -> np.ndarray:
     """Windowed Phi_MI evaluated at n_eval points and interpolated to every sample."""
     total = len(traj)
-    min_len = max(40, 3 * traj.shape[1])
-    idx = np.unique(np.linspace(min_len, total - 1, n_eval).astype(int))
+    if win < 3 or total < 3 or n_eval < 2:
+        raise ValueError("need at least three samples, a window >= 3 and two evaluations")
+    min_len = min(win, total, max(40, 3 * traj.shape[1]))
+    idx = np.unique(np.linspace(min_len - 1, total - 1, n_eval).astype(int))
     vals = []
     for i in idx:
-        seg = traj[max(0, i - win) : i + 1]
-        if len(seg) < min_len:
-            seg = traj[: min(total, min_len)]
+        seg = traj[max(0, i + 1 - win) : i + 1]
         vals.append(phi_mip(seg))
     return np.interp(np.arange(total), idx, vals)
 
@@ -363,14 +392,15 @@ def hebbian_run(
 
 
 def relax(x0: np.ndarray, w: np.ndarray, steps: int = 150) -> np.ndarray:
-    """Relax a batch of states (B, N) on the autonomous rate network with weights w."""
+    """Relax probes (B, N) for one weight matrix or a stack of snapshots."""
     x = np.array(x0, float)
+    wt = w.swapaxes(-1, -2)
+
+    def rhs(y):
+        return (-y + np.tanh(y @ wt)) / TAU
+
     for _ in range(steps):
-        k1 = (-x + np.tanh(x @ w.T)) / TAU
-        k2 = (-(x + 0.5 * DT * k1) + np.tanh((x + 0.5 * DT * k1) @ w.T)) / TAU
-        k3 = (-(x + 0.5 * DT * k2) + np.tanh((x + 0.5 * DT * k2) @ w.T)) / TAU
-        k4 = (-(x + DT * k3) + np.tanh((x + DT * k3) @ w.T)) / TAU
-        x = x + DT * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
+        x = rk4_step(x, rhs, DT)
     return x
 
 
@@ -410,6 +440,14 @@ def workspace_matrix(coupling: float = 1.0) -> np.ndarray:
     return w
 
 
+def _workspace_step(x: np.ndarray, w: np.ndarray, drive: np.ndarray) -> np.ndarray:
+    # Keep the same matrix-vector product for an individual state and for a batch.
+    def rhs(y):
+        return -y + _ws_sig((w @ y[..., None])[..., 0] + drive)
+
+    return np.clip(rk4_step(x, rhs, 0.1), 0.0, 1.0)
+
+
 def workspace_trace(
     gain: float,
     coupling: float = 1.0,
@@ -423,15 +461,12 @@ def workspace_trace(
     w = workspace_matrix(coupling)
     x = np.zeros(w.shape[0])
     out = np.empty((steps, w.shape[0]))
-    dt = 0.1
     z = noise * rng.normal(0.0, 1.0, (steps, w.shape[0])) if noise > 0 else np.zeros((steps, w.shape[0]))
     for k in range(steps):
         drive = np.zeros(w.shape[0])
         if stim[0] <= k < stim[1]:
             drive[:WS_SIZE] = gain
-        dd = drive + z[k]
-        x = rk4_step(x, lambda y, d=dd: -y + _ws_sig(w @ y + d), dt)
-        x = np.clip(x, 0.0, 1.0)
+        x = _workspace_step(x, w, drive + z[k])
         out[k] = x
     return out
 
@@ -439,12 +474,23 @@ def workspace_trace(
 def workspace_sweep(coupling: float, gains: np.ndarray) -> np.ndarray:
     """Steady workspace activity for each stimulus gain (the ignition curve)."""
     n_sens = WS_MODULES * WS_SIZE
-    return np.array(
-        [
-            workspace_trace(g, coupling, steps=320, stim=(60, 320))[-40:, n_sens:].mean()
-            for g in gains
-        ]
-    )
+    w = workspace_matrix(coupling)
+    responses = []
+    remaining = iter(gains)
+    # Each independent trace has the same 60-step baseline and 260 driven steps.
+    # Limit the batch size even for long user-defined sweeps.
+    while batch := list(islice(remaining, 64)):
+        x = np.zeros((len(batch), w.shape[0]))
+        drive = np.zeros_like(x)
+        tail = np.empty((len(batch), 40, w.shape[0] - n_sens))
+        for k in range(320):
+            if k == 60:
+                drive[:, :WS_SIZE] = np.asarray(batch).reshape(len(batch), -1)
+            x = _workspace_step(x, w, drive)
+            if k >= 280:
+                tail[:, k - 280] = x[:, n_sens:]
+        responses.extend(sample.mean() for sample in tail)
+    return np.array(responses)
 
 
 def ignition_threshold(gains: np.ndarray, resp: np.ndarray) -> float:
@@ -477,15 +523,13 @@ def _twin(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
 
     probes = rng.normal(0.0, 0.5, (16, n))
 
-    def basin(wax: np.ndarray, wbx: np.ndarray):
-        ea, eb = relax(probes, wax * j), relax(probes, wbx * j)
-        return float(np.mean(np.linalg.norm(ea - eb, axis=1)) / (2.0 * np.sqrt(n))), ea, eb
-
-    sep = np.zeros(len(ta))
     stride = 10
-    for i in range(0, len(ta), stride):
-        sep[i : i + stride] = basin(snaps_a[i], snaps_b[i])[0]
-    basin_final, end_a, end_b = basin(wa, wb)
+    # Probe every tenth recorded state and the separate final weights in one batch.
+    ea = relax(probes, np.stack(snaps_a[::stride] + [wa]) * j)
+    eb = relax(probes, np.stack(snaps_b[::stride] + [wb]) * j)
+    separation = np.linalg.norm(ea - eb, axis=-1).mean(axis=-1) / (2.0 * np.sqrt(n))
+    sep = np.repeat(separation[:-1], stride)[:len(ta)]
+    basin_final, end_a, end_b = float(separation[-1]), ea[-1], eb[-1]
     wdiv = np.linalg.norm(np.array(snaps_a) - np.array(snaps_b), axis=(1, 2)) / (
         np.linalg.norm(snaps_a, axis=(1, 2)) + np.linalg.norm(snaps_b, axis=(1, 2)) + 1e-9
     )
@@ -563,18 +607,20 @@ def _workspace(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
 
 def _phi_sweep(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     n = N_UNITS
-    js = np.linspace(0.0, 2.5, 21)
-    phis, dims, store = [], [], []
+    js = np.linspace(0.0, 2.5, 21) * p["coupling"]
+    phis, dims = [], []
+    best = -np.inf
     for jv in js:
         rng = np.random.default_rng(seed)
-        w = topology_weights(rng, n, jv * p["coupling"], "integrated")
+        w = topology_weights(rng, n, jv, "integrated")
         tr = linear_trajectory(w, p["noise"], 2400, rng)
-        store.append((w, tr))
         phis.append(phi_mip(tr))
+        if phis[-1] > best:
+            best, best_weights, best_trace = phis[-1], w, tr
         dims.append(participation_ratio(tr))
     phis = np.array(phis)
     k = int(np.argmax(phis))
-    w, tr = store[k]
+    w, tr = best_weights, best_trace
     rng = np.random.default_rng(seed)
     w_mod = topology_weights(rng, n, 0.0, "modular")
     tr_mod = linear_trajectory(w_mod, p["noise"], 2400, rng)
@@ -718,6 +764,15 @@ def _modular(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     )
 
 
+def _sustained_recovery(after: np.ndarray) -> tuple[float, bool, float]:
+    """First sample below threshold through the end, or the observation limit."""
+    threshold = 0.1 * float(np.max(after[:20]))
+    outside = np.flatnonzero(after >= threshold)
+    first = int(outside[-1]) + 1 if outside.size else 0
+    last = len(after) - 1
+    return min(first, last) * DT, first <= last, threshold
+
+
 def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     n = N_UNITS
     rng = np.random.default_rng(seed)
@@ -729,6 +784,7 @@ def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
     kick_t, steps = 120, 520
     direction = rng.normal(0, 1, n)
     direction /= np.linalg.norm(direction)
+    impulse = 1.2 * np.sqrt(n) * direction
 
     def run(wm: np.ndarray):
         x = target.astype(float) * 0.9
@@ -736,27 +792,21 @@ def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
         for s in range(steps):
             x = rk4_step(x, lambda y, ww=wm: rate_rhs(y, ww, 0.0), DT)
             if s == kick_t:
-                x = x + 1.2 * np.sqrt(n) * direction
+                x = x + impulse
             out[s] = x
         dist = np.minimum(
             np.linalg.norm(out - target, axis=1), np.linalg.norm(out + target, axis=1)
         ) / np.sqrt(n)
-        dist[:kick_t] = 0.0
         return out, dist
 
     tr_c, d_c = run(w * j)
     tr_u, d_u = run(w0 * 3.0 * j)
 
-    def recovery(d: np.ndarray) -> float:
-        after = d[kick_t:]
-        thr = 0.1 * after[:20].max()
-        idx = np.where(after[3:] < thr)[0]
-        if len(idx) and after[-1] < thr:
-            return float((idx[0] + 3) * DT)
-        return float(len(after) * DT)
+    time_c, observed_c, threshold_c = _sustained_recovery(d_c[kick_t:])
+    time_u, observed_u, threshold_u = _sustained_recovery(d_u[kick_t:])
 
     proj_a, proj_b, pproj = pca_projection(tr_c, tr_u, np.vstack([pats, -pats]))
-    restored = d_c[-1] < 0.2
+    restored = observed_c and d_c[-1] < 0.2
     return SimResult(
         preset=spec,
         params=p,
@@ -767,11 +817,18 @@ def _perturb(spec: PresetSpec, p: dict[str, float], seed: int) -> SimResult:
         curves={"distance_crystallized": d_c, "distance_untrained": d_u},
         metrics={
             "phi_mip": phi_mip(tr_c[:kick_t] + 0.02 * rng.normal(0, 1, (kick_t, n))),
-            "recovery_time_crystallized": recovery(d_c),
-            "recovery_time_untrained": recovery(d_u),
+            "recovery_time_crystallized": time_c,
+            "recovery_time_untrained": time_u,
+            "recovery_observed_crystallized": observed_c,
+            "recovery_observed_untrained": observed_u,
+            "recovery_threshold_crystallized": threshold_c,
+            "recovery_threshold_untrained": threshold_u,
+            "observation_span": (steps - 1 - kick_t) * DT,
+            "kick_time": kick_t * DT,
             "return_distance_crystallized": float(d_c[-1]),
             "return_distance_untrained": float(d_u[-1]),
-            "perturbation_displacement": float(max(d_c[kick_t:].max(), d_u[kick_t:].max())),
+            "perturbation_displacement": float(np.linalg.norm(impulse) / np.sqrt(n)),
+            "peak_target_distance": float(max(d_c[kick_t:].max(), d_u[kick_t:].max())),
         },
         regime="BASIN RESTORED" if restored else "BASIN SHIFTED",
         labels={"a": "CRYSTALLIZED", "b": "UNTRAINED"},
@@ -797,7 +854,10 @@ def simulate(
     """Run one preset experiment and return its SimResult."""
     spec = get_preset(preset_id)
     p = _params(spec, overrides)
-    return _RUNNERS[spec.kind](spec, p, spec.seed if seed is None else int(seed))
+    actual_seed = spec.seed if seed is None else int(seed)
+    result = _RUNNERS[spec.kind](spec, p, actual_seed)
+    result.seed = actual_seed
+    return result
 
 
 def telemetry(res: SimResult) -> dict:
@@ -805,14 +865,23 @@ def telemetry(res: SimResult) -> dict:
     out: dict = {
         "preset": res.preset.preset_id,
         "title": res.preset.title,
+        "seed": res.seed,
+        "partitions": len(balanced_bipartitions(res.traj_a.shape[1])),
         "n_units": int(res.traj_a.shape[1]),
         "steps": int(res.traj_a.shape[0]),
         "parameters": {k: round(float(v), 6) for k, v in res.params.items()},
         "regime": res.regime,
     }
-    out.update({k: round(float(v), 6) for k, v in res.metrics.items()})
+    out.update({k: v if isinstance(v, bool) else round(float(v), 6) for k, v in res.metrics.items()})
+    if res.preset.kind == "perturb":
+        out["kick_index"] = int(res.extra["kick_index"])
+        for label in ("crystallized", "untrained"):
+            if not out["recovery_observed_" + label]:
+                out["recovery_time_" + label] = None
     if res.sweep_x is not None:
-        out["sweep_x"] = [round(float(v), 4) for v in res.sweep_x]
+        out["sweep_x"] = res.sweep_x.tolist()
+        if res.preset.kind == "phi-sweep":
+            out["phi_peak_coupling"] = res.metrics["phi_peak_coupling"]
         for k, v in res.sweep.items():
             out["sweep_" + k] = [round(float(x), 6) for x in v]
     return out
@@ -820,18 +889,25 @@ def telemetry(res: SimResult) -> dict:
 
 def trajectory_json(res: SimResult, max_points: int = 400) -> dict:
     """Down-sampled trajectories and curves for JSON export."""
-    stride = max(1, len(res.t) // max_points)
+    if max_points < 2:
+        raise ValueError("max_points must be at least two to include both endpoints")
+    indices = np.linspace(0, len(res.t) - 1, min(max_points, len(res.t)), dtype=int)
+    if "kick_index" in res.extra and len(indices) >= 3:
+        # Keep the impulse itself even in a sparse export. Never move endpoints.
+        kick = int(res.extra["kick_index"])
+        indices[1 + np.argmin(np.abs(indices[1:-1] - kick))] = kick
     data = telemetry(res)
-    data["t"] = [round(float(v), 4) for v in res.t[::stride]]
-    data["trajectory_a"] = np.round(res.traj_a[::stride], 4).tolist()
+    data["sample_indices"] = indices.tolist()
+    data["t"] = [round(float(v), 4) for v in res.t[indices]]
+    data["trajectory_a"] = np.round(res.traj_a[indices], 4).tolist()
     if res.traj_b is not None and len(res.traj_b) == len(res.t):
-        data["trajectory_b"] = np.round(res.traj_b[::stride], 4).tolist()
+        data["trajectory_b"] = np.round(res.traj_b[indices], 4).tolist()
     if "proj_a" in res.extra:
-        data["pca_a"] = np.round(res.extra["proj_a"][::stride], 4).tolist()
+        data["pca_a"] = np.round(res.extra["proj_a"][indices], 4).tolist()
     if res.extra.get("proj_b") is not None:
-        data["pca_b"] = np.round(res.extra["proj_b"][::stride], 4).tolist()
+        data["pca_b"] = np.round(res.extra["proj_b"][indices], 4).tolist()
     data["curves"] = {
-        k: [round(float(v), 5) for v in np.asarray(c)[::stride]] for k, c in res.curves.items()
+        k: [round(float(v), 5) for v in np.asarray(c)[indices]] for k, c in res.curves.items()
     }
     return data
 

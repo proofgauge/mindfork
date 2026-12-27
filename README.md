@@ -62,10 +62,52 @@ mindfork studio --port 8765
 
 Common overrides: `--coupling`, `--plasticity`, `--gain`, `--noise`, `--seed`.
 
+### Export a sequence of stills from one synthetic run
+
+Keep the preset and seed fixed. Use `render --progress` to reveal the
+first point, part of the curves or the entire plot. For example, these
+commands create two stills and one matching trajectory file.
+
+```sh
+mindfork render --seed 23 --progress 0.25 -o build/quarter.png
+mindfork render --seed 23 --progress 1 -o build/final.png
+mindfork simulate --seed 23 --trajectory -o build/run.json
+```
+
+The fraction runs from 0 to 1, with 1 as the default. Each curve uses
+the nearest sample between its first and last indices. Curves with
+different sample counts advance independently. The fraction controls
+the drawing only. The axes, reference markers and summary describe the
+full run. A partial PNG is labelled accordingly. The JSON still covers
+the entire run, including both endpoints. For quick checks, use
+`mindfork simulate --seed 23 -o -` to write the summary to stdout.
+
+Use 960 × 600 or larger for text. Thumbnails are reduced from a larger
+layout. Extra-wide canvases include margins so the plots retain their
+shape. Use `.png` for stills and sheets, `.gif` for the demo and
+`.json` for data. A conflicting extension or a symbolic link at the
+output name is rejected. Exports write a temporary file beside the
+destination and replace the previous file only after a successful
+write. Leave room for both files and avoid simultaneous writers.
+
 ## Studio
 
 `mindfork studio` starts a dark local web UI with a preset selector and sliders for recurrent
 coupling, Hebbian plasticity, input gain and noise, plus one-click PNG and JSON export.
+
+Choose a preset to load its slider positions and seed immediately.
+On the first preset, set **Random seed** to 23 and **Curve reveal** to
+25% to match `quarter.png` above. **Export PNG** uses the selected
+fraction. **Export JSON** keeps the full trajectory. Compute time is the
+elapsed time for the summary request, separate from the plot's time axis.
+The local PNG endpoint accepts the same fraction as the CLI, for example
+`/api/render.png?seed=23&progress=0.25`.
+
+Both exports download files while Studio stays open with the same seed,
+sliders and preview. For the first preset the suggested names are
+`twin-attractor-fork.png` and `twin-attractor-fork-analysis.json`.
+Other presets use their own IDs. The browser may add a suffix if a file
+already exists.
 
 ## Python API
 
@@ -90,6 +132,96 @@ pytest
 - S. Dehaene, M. Kerszberg, J.-P. Changeux (1998). A neuronal model of a global workspace in effortful cognitive tasks. *PNAS*.
 - A. B. Barrett, A. K. Seth (2011). Practical measures of integrated information for time-series data. *PLoS Computational Biology*.
 
+## Check the integration proxy on a known case
+
+```python
+import math
+import numpy as np
+from mindfork.dynamics import phi_from_covariances
+
+r = 0.7
+cross = np.array([[0, r], [r, 0]])
+phi, scores, index = phi_from_covariances(np.eye(2), np.eye(2), cross)
+assert len(scores) == 1 and index == 0
+assert math.isclose(phi, -math.log1p(-r*r))  # 0.6733445533 nats
+```
+
+The two present variables are independent, as are the two future variables. Each predicts only its partner at the next step. There is one equal split and the joint conditional covariance is (1 − r²) times the identity. Its determinant gives the independent check above.
+
+`balanced_bipartitions` requires an even number of units. It returns up to the requested count, capped at the number of distinct equal splits after identifying complements. The normalization denominator is `max(1, N/2 - 1)`. The default 16-unit experiment samples 16 cuts and therefore reports a minimum over that set only. This is a Gaussian network statistic. It cannot establish consciousness.
+
+```bash
+python -m mindfork simulate --preset integrated-info-phi-sweep --seed 23 --trajectory -o build/sweep.json
+python -m pytest -q tests/test_partitions.py
+```
+
+The export records the seed, partition count and up to 400 time indices including the first and last sample. The same indices select every trajectory, projection and time curve. The independent coupling sweep keeps its own axis.
+
+## Check perturbation recovery
+
+```bash
+python -m mindfork simulate --preset perturbation-resilience --trajectory -o response.json
+python -m pytest -W error tests/test_resilience.py
+```
+
+The distance is the smaller root-mean-square error to the bipolar target
+or its negative, measured before and after the impulse. The threshold is
+10 percent of the peak distance in the first 20 post-impulse samples.
+Recovery starts at the first sample that stays below this threshold
+through the rest of the recorded run. Times are relative to the impulse.
+
+With seed 13, the trained run recovers after 2.35 time units. The untrained
+run does not recover within 19.95 units. A missing recovery has a JSON
+time of `null` and a false `recovery_observed_*` flag. In Python the time
+field holds the observation limit in that case. Exports with room for
+three or more samples always include the impulse and both endpoints.
+
+The integration sweep reports the scaled coupling passed to the network
+constructor. For example, `--coupling 2` sweeps from 0 to 5. The stability
+rescaling of the resulting connectivity matrix still applies.
+
 ## License
 
 MIT (c) 2026 proofgauge
+
+### Checking the Studio preview
+
+Run `mindfork studio` and open the local URL printed by the command.
+The preview, readings and downloads update together. Studio clears both
+download links and their filenames while an update is pending, when the
+seed is invalid or if the preview fails. **Retry preview** keeps the current edits
+after an error. **Reset to Preset** restores the original controls, seed
+and full plot. On narrow screens, use **Settings** and **Preview** to
+move between sections.
+
+Run `python -m pytest -q tests/test_studio_page.py tests/test_preview_export.py tests/test_download_links.py`
+with Node.js on PATH to check the served script, layout, file protection,
+matching CLI and Studio frames and agreement between browser filenames
+and HTTP responses. The download link tests use local mocks.
+
+To check the layout locally, start `mindfork studio` on the loopback address.
+With Node.js, Playwright and the chosen browser installed, run a command below in a
+second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
+The test checks eight widths from 320 to 1280 pixels, editing, retry,
+reset, the actual PNG and JSON files and preservation of the edited
+preview after each download. Chromium is the default and
+accepts `CHROMIUM_PATH`. Playwright is only needed for this test.
+
+```sh
+node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=webkit node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=firefox node tests/check-studio.cjs "$STUDIO_URL"
+```
+
+### Comparing independent trials
+
+The twin example evaluates the same 16 probes at every tenth saved state
+and once more at the final weights. Each probe runs for all 150 steps.
+The workspace sweep processes up to 64 gains together and averages the
+last 40 of 320 steps for each gain. Changing the batch size does not change
+the time step, the number of probes or the gain grid. As with other
+floating-point calculations, small differences can occur between platforms.
+
+Run `python -m pytest -q tests/test_batched_trials.py` to compare batches
+with individual integrations, including the transition from one batch to
+the next.
