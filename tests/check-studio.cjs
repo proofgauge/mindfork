@@ -2,7 +2,30 @@
 const assert = require("node:assert/strict");
 const { chromium, firefox, webkit } = require("playwright");
 
+async function checkLinks(page, enabled) {
+  const preset = await page.locator("#preset").inputValue();
+  for (const [selector, suffix] of [["#dlPng", ".png"], ["#dlJson", "-analysis.json"]]) {
+    const link = page.locator(selector);
+    assert.equal(await link.getAttribute("download"), enabled ? preset + suffix : null);
+    assert.equal(await link.getAttribute("aria-disabled"), enabled ? null : "true");
+    if (!enabled) assert.equal(await link.getAttribute("href"), null);
+  }
+}
+
+function editorState(page) {
+  return page.evaluate(() => ({
+    url: location.href,
+    documentTime: performance.timeOrigin,
+    controls: Array.from(document.querySelectorAll("select,input"), el => [el.id, el.value]),
+    preview: document.querySelector("#preview").currentSrc,
+    hidden: document.querySelector("#preview").hidden,
+    summary: document.querySelector("#stats").textContent
+  }));
+}
+
 async function save(page, selector, filename) {
+  const before = await editorState(page);
+  await checkLinks(page, true);
   const [file] = await Promise.all([
     page.waitForEvent("download"),
     page.locator(selector).click()
@@ -10,6 +33,9 @@ async function save(page, selector, filename) {
   assert.equal(file.suggestedFilename(), filename);
   const chunks = [];
   for await (const chunk of await file.createReadStream()) chunks.push(chunk);
+  assert.equal(await file.failure(), null);
+  assert.deepEqual(await editorState(page), before, "Export changed the open editor");
+  await checkLinks(page, true);
   return Buffer.concat(chunks);
 }
 
@@ -72,6 +98,7 @@ async function main() {
       }
     }
     await ready();
+    await checkLinks(page, true);
     const download = page.locator("#dlJson");
     const before = await download.getAttribute("href");
     assert.equal(await page.locator("#v_plasticity").textContent(), "0.12");
@@ -98,7 +125,10 @@ async function main() {
       }
       assertPending();
       function assertPending() {
-        if (document.querySelector("#dlJson").hasAttribute("href")) throw Error("Stale download");
+        for (const link of document.querySelectorAll("#dlPng,#dlJson")) {
+          if (link.hasAttribute("href") || link.hasAttribute("download") ||
+              link.getAttribute("aria-disabled") !== "true") throw Error("Stale download");
+        }
       }
     });
     await page.waitForFunction(() => document.querySelector("#dlJson").hasAttribute("href"));
@@ -110,14 +140,17 @@ async function main() {
     await range.press("ArrowRight");
     await page.getByText("Preview unavailable.", {exact:false}).waitFor();
     assert.equal(await download.getAttribute("href"), null);
+    await checkLinks(page, false);
     await page.locator("#retryBtn").click();
     await ready();
+    await checkLinks(page, true);
     assert.equal(await range.inputValue(), "1.05");
     await page.locator("#resetBtn").click();
     await page.waitForFunction(() => document.querySelector("#dlPng").hasAttribute("href"));
     await page.locator("#seed").fill("-1");
     assert.equal(await download.getAttribute("href"), null);
     assert.equal(await page.locator("#dlPng").getAttribute("href"), null);
+    await checkLinks(page, false);
 
     const response = page.waitForResponse(res => {
       const url = new URL(res.url());
@@ -142,6 +175,7 @@ async function main() {
     assert.equal(data.trajectory_a.length, data.sample_indices.length);
     await page.locator("#resetBtn").click();
     await ready();
+    await checkLinks(page, true);
     assert.equal(await download.getAttribute("href"), before);
     assert.equal(await page.locator("#seed").inputValue(), "7");
     assert.equal(await page.locator("#v_progress").textContent(), "100%");

@@ -103,6 +103,12 @@ elapsed time for the summary request, separate from the plot's time axis.
 The local PNG endpoint accepts the same fraction as the CLI, for example
 `/api/render.png?seed=23&progress=0.25`.
 
+Both exports download files while Studio stays open with the same seed,
+sliders and preview. For the first preset the suggested names are
+`twin-attractor-fork.png` and `twin-attractor-fork-analysis.json`.
+Other presets use their own IDs. The browser may add a suffix if a file
+already exists.
+
 ## Python API
 
 ```python
@@ -181,22 +187,24 @@ MIT (c) 2026 proofgauge
 ### Checking the Studio preview
 
 Run `mindfork studio` and open the local URL printed by the command.
-The preview, readings and downloads update together. During an update the
-links are unavailable, so a slow response for an earlier slider position
-cannot export the wrong result. **Retry preview** keeps the current edits
+The preview, readings and downloads update together. Studio clears both
+download links and their filenames while an update is pending, when the
+seed is invalid or if the preview fails. **Retry preview** keeps the current edits
 after an error. **Reset to Preset** restores the original controls, seed
 and full plot. On narrow screens, use **Settings** and **Preview** to
 move between sections.
 
-Run `python -m pytest -q tests/test_studio_page.py tests/test_preview_export.py`
-with Node.js on PATH to check the served script, layout, file protection
-and matching CLI and Studio frames.
+Run `python -m pytest -q tests/test_studio_page.py tests/test_preview_export.py tests/test_download_links.py`
+with Node.js on PATH to check the served script, layout, file protection,
+matching CLI and Studio frames and agreement between browser filenames
+and HTTP responses. The download link tests use local mocks.
 
 To check the layout locally, start `mindfork studio` on the loopback address.
 With Node.js, Playwright and the chosen browser installed, run a command below in a
 second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
 The test checks eight widths from 320 to 1280 pixels, editing, retry,
-reset and the actual PNG and JSON files. Chromium is the default and
+reset, the actual PNG and JSON files and preservation of the edited
+preview after each download. Chromium is the default and
 accepts `CHROMIUM_PATH`. Playwright is only needed for this test.
 
 ```sh

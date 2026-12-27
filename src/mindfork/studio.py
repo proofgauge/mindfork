@@ -73,7 +73,7 @@ a[aria-disabled="true"] { opacity: .5; cursor: wait; }
 <div class="btns">
 <button id="resetBtn" type="button">Reset to Preset</button>
 <button id="retryBtn" type="button" hidden>Retry preview</button>
-<a id="dlPng" class="dl primary" href="#">Export PNG</a><a id="dlJson" class="dl" href="#">Export JSON</a>
+<a id="dlPng" class="dl primary" aria-disabled="true">Export PNG</a><a id="dlJson" class="dl" aria-disabled="true">Export JSON</a>
 </div>
 <div class="stats" id="stats" role="status" aria-live="polite">Integrating recurrent network on CPU...</div>
 </aside>
@@ -114,7 +114,15 @@ function showResults(d) {
     stats.textContent=lines.join("\n");
 }
 
-// One generation owns the numbers, the preview and both download URLs.
+function disableExports() {
+  for (const link of [png, jsonLink]) {
+    link.removeAttribute("href");
+    link.removeAttribute("download");
+    link.setAttribute("aria-disabled", "true");
+  }
+}
+
+// One generation owns the numbers, the preview and both download names and URLs.
 async function loadResult(query, progress, version) {
   pending = new AbortController();
   try {
@@ -134,11 +142,17 @@ async function loadResult(query, progress, version) {
     preview.src = image.src;
     preview.alt = el.preset.selectedOptions[0].textContent + ", curves " + el.progress.value + "%";
     preview.hidden = false;
+    // Explicit download names keep WebKit in Studio when exporting JSON.
+    const preset = new URLSearchParams(query).get("preset");
+    png.download = preset + ".png";
+    jsonLink.download = preset + "-analysis.json";
     png.href = image.src + "&download=1";
     jsonLink.href = "/api/analysis.json?" + query;
     for (const link of [png, jsonLink]) link.removeAttribute("aria-disabled");
   } catch (error) {
     if (version === revision) {
+      disableExports();
+      preview.hidden = true;
       stats.textContent = "Preview unavailable. " + error.message;
       retry.hidden = false;
     }
@@ -159,10 +173,7 @@ function refresh() {
   const version = ++revision;
   clearTimeout(timer);
   if (pending) pending.abort();
-  for (const link of [png, jsonLink]) {
-    link.removeAttribute("href");
-    link.setAttribute("aria-disabled", "true");
-  }
+  disableExports();
   preview.hidden = true;
   const valid = el.seed.validity.valid;
   el.seed.setAttribute("aria-invalid", String(!valid));
