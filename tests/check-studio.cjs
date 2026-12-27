@@ -110,12 +110,17 @@ async function main() {
       const original = preset.value;
       preset.selectedIndex = 1;
       preset.dispatchEvent(new Event("input", {bubbles: true}));
-      const values = ["noise", "plasticity", "seed"].map(k => document.getElementById(k).value);
+      // Range values can serialize as "0" or "0.0". Seeds must retain all digits.
+      const values = {
+        noise: document.getElementById("noise").valueAsNumber,
+        plasticity: document.getElementById("plasticity").valueAsNumber,
+        seed: document.getElementById("seed").value
+      };
       preset.value = original;
       preset.dispatchEvent(new Event("input", {bubbles: true}));
       return values;
     });
-    assert.deepEqual(changed, ["0.02", "0", "11"]);
+    assert.deepEqual(changed, {noise: 0.02, plasticity: 0, seed: "11"});
     await ready();
     const range = page.locator('input[type="range"]:enabled').first();
     await range.evaluate(element => {
@@ -144,7 +149,7 @@ async function main() {
     await page.locator("#retryBtn").click();
     await ready();
     await checkLinks(page, true);
-    assert.equal(await range.inputValue(), "1.05");
+    assert.equal(await range.evaluate(input => input.valueAsNumber), 1.05);
     await page.locator("#resetBtn").click();
     await page.waitForFunction(() => document.querySelector("#dlPng").hasAttribute("href"));
     await page.locator("#seed").fill("-1");
